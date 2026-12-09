@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -12,7 +13,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import * as PiAi from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getCachedCredentials, saveCredentialsToAuthFile } from "../auth/oauth.js";
+import { getCachedCredentials, resolveQoderIdentity, saveCredentialsToAuthFile } from "../auth/oauth.js";
 import { clearQoderModelsMemCache } from "../catalog.js";
 import type { QoderUsage } from "../credits.js";
 import { resolveRequestContext, streamQoder } from "../protocol/stream.js";
@@ -190,6 +191,8 @@ describe("streamQoder", () => {
     globalThis.fetch = originalFetch;
     if (originalCnPat === undefined) delete process.env.QODERCN_PERSONAL_ACCESS_TOKEN;
     else process.env.QODERCN_PERSONAL_ACCESS_TOKEN = originalCnPat;
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -204,6 +207,209 @@ describe("streamQoder", () => {
     expect(msg.stopReason).toBe("stop");
     const text = msg.content.find((c) => c.type === "text");
     expect(text && "text" in text ? text.text : "").toBe("OK");
+  });
+
+  it.each(["\n", "\r\n", "\r"])("flushes a fragmented EOF finish frame with %j delimiters", async (eol) => {
+    const sse = (sseEnvelope(chunk({ content: "中文 😀" })) + sseEnvelope(finishChunk("length"))).trimEnd();
+    const bytes = new TextEncoder().encode(sse.replaceAll("\n", eol));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    globalThis.fetch = vi.fn(async () => new Response(body));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({
+      type: "done",
+      reason: "length",
+      message: { content: [{ type: "text", text: "中文 😀" }], usage: { totalTokens: 2 } },
+    });
+    expect(body.locked).toBe(false);
+  });
+
+  it("accepts a complete DONE payload at EOF without a trailing newline", async () => {
+    globalThis.fetch = mockFetch(`${sseEnvelope(chunk({ content: "OK" }))}data: [DONE]`);
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "done", message: { content: [{ type: "text", text: "OK" }] } });
+  });
+
+  it("rejects invalid UTF-8 in tool arguments instead of executing replacement characters", async () => {
+    const sse =
+      sseEnvelope(
+        chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      ) + DONE_SSE;
+    const bytes = new TextEncoder().encode(sse);
+    bytes[sse.indexOf("x")] = 0xff;
+    globalThis.fetch = vi.fn(async () => new Response(bytes));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /malformed UTF-8/i } });
+  });
+
+  it.each(["", `: heartbeat\n\nevent: ping\ndata: null\n\n${DONE_SSE}`])(
+    "reports an empty or heartbeat-only response as a provider error",
+    async (sse) => {
+      globalThis.fetch = mockFetch(sse);
+      const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+      expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /server error/i } });
+    },
+  );
+
+  it("skips unknown events while preserving a valid text reply", async () => {
+    globalThis.fetch = mockFetch(
+      ': heartbeat\n\nevent: ping\ndata: {"type":"ping"}\n\ndata: null\n\n' +
+        sseEnvelope(chunk({ content: "OK" })) +
+        DONE_SSE,
+    );
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "done", message: { content: [{ type: "text", text: "OK" }] } });
+  });
+
+  it("reports an explicit error event without reflecting its payload", async () => {
+    const secret = "synthetic-private-event-data";
+    globalThis.fetch = mockFetch(`event: error\ndata: {"message":"${secret}"}\n\n`);
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /upstream error event/i } });
+    expect(JSON.stringify(events.at(-1))).not.toContain(secret);
+  });
+
+  it("turns content filtering into a host-compatible error without releasing tool calls", async () => {
+    globalThis.fetch = mockFetch(
+      sseEnvelope(chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "read", arguments: "{}" } }] })) +
+        sseEnvelope(finishChunk("content_filter")) +
+        DONE_SSE,
+    );
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { content: [], errorMessage: /content filter/i } });
+  });
+
+  it.each(["eof", "read error"])(
+    "rejects a tool call whose stream ends with %s before a finish marker",
+    async (end) => {
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent) {
+            if (end === "eof") controller.close();
+            else controller.error(new Error("synthetic-private-transport-data"));
+            return;
+          }
+          sent = true;
+          const sse = sseEnvelope(
+            chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "read", arguments: "{}" } }] }),
+          );
+          controller.enqueue(new TextEncoder().encode(sse));
+        },
+      });
+      globalThis.fetch = vi.fn(async () => new Response(body));
+      const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+      expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+      const terminal = events.at(-1);
+      expect(terminal?.type).toBe("error");
+      if (terminal?.type !== "error") throw new Error("expected error");
+      expect(PiAi.isRetryableAssistantError(terminal.error)).toBe(true);
+      expect(terminal.error.content).toEqual([]);
+      expect(terminal.error.errorMessage).not.toContain("synthetic-private-transport-data");
+      expect(body.locked).toBe(false);
+    },
+  );
+
+  it("rejects a dropped frame even when later text and the finish marker are valid", async () => {
+    globalThis.fetch = mockFetch(
+      sseEnvelope(chunk({ content: "before" })) +
+        'data: {"statusCodeValue":200,"body":\n\n' +
+        sseEnvelope(chunk({ content: "after" })) +
+        DONE_SSE,
+    );
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /unparseable upstream payload/i } });
+  });
+
+  it.each([null, { index: 0, id: 0 }, { index: -1 }, { index: 0, function: [] }])(
+    "rejects malformed tool-call entries %j without publishing an executable batch",
+    async (malformed) => {
+      const valid = { index: 0, id: "call_1", function: { name: "read", arguments: "{}" } };
+      globalThis.fetch = mockFetch(
+        sseEnvelope(chunk({ tool_calls: [valid] })) + sseEnvelope(chunk({ tool_calls: [malformed] })) + DONE_SSE,
+      );
+      const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+      expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+      expect(events.at(-1)).toMatchObject({ type: "error", error: { content: [], errorMessage: /tool-call/i } });
+    },
+  );
+
+  it("cancels an idle reader and removes abort listeners even if cancellation never settles", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    globalThis.fetch = vi.fn(async () => new Response(body));
+    const pending = consume(
+      streamQoder(makeModel(), makeContext(), { apiKey: "fake", signal: caller.signal, timeoutMs: 50 }),
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect((await pending).at(-1)).toMatchObject({ type: "error", error: { errorMessage: /timed out/i } });
+  });
+
+  it("cancels a pending reader immediately on caller abort and discards the abort reason", async () => {
+    const caller = new AbortController();
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sseEnvelope(chunk({ content: "first" }))));
+      },
+      cancel,
+    });
+    globalThis.fetch = vi.fn(async () => new Response(body));
+    const events = [];
+    for await (const event of streamQoder(makeModel(), makeContext(), { apiKey: "fake", signal: caller.signal })) {
+      events.push(event);
+      if (event.type === "text_delta") caller.abort(new Error("synthetic-private-abort-data"));
+    }
+    expect(events.at(-1)).toMatchObject({ type: "error", reason: "aborted", error: { errorMessage: "Aborted" } });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("bounds a cold identity lookup before any chat request is sent", async () => {
+    vi.useFakeTimers();
+    vi.mocked(resolveQoderIdentity).mockImplementationOnce(
+      (_token, _provider, _mode, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    );
+    globalThis.fetch = vi.fn();
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", timeoutMs: 50 }));
+    await vi.advanceTimersByTimeAsync(50);
+    expect((await pending).at(-1)).toMatchObject({ type: "error", error: { errorMessage: /timed out.*identity/i } });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps raw upstream diagnostics out of HTTP errors and SSE debug logs", async () => {
+    vi.stubEnv("QODER_DEBUG", "1");
+    const secret = "synthetic-private-key";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(`Authorization: Bearer ${secret}`, { status: 400, statusText: secret }))
+      .mockResolvedValueOnce(new Response(`data: {"body":"Authorization: Bearer ${secret}"}\n\n${DONE_SSE}`));
+    const http = await consume(streamQoder(makeModel(), makeContext(), { apiKey: secret }));
+    const sse = await consume(streamQoder(makeModel(), makeContext(), { apiKey: secret }));
+    expect(http.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /400/ } });
+    expect(sse.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /server error/i } });
+    expect(log).toHaveBeenCalled();
+    expect(JSON.stringify([http.at(-1), sse.at(-1), log.mock.calls])).not.toMatch(
+      /synthetic-private-key|Authorization/,
+    );
   });
 
   it("renews once and retries after a 105 Login expired rejection", async () => {

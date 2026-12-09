@@ -209,6 +209,7 @@ function getRegionEndpointsURL(mode: QoderMode): string {
 export async function fetchQoderRegionEndpoints(
   mode: QoderMode,
   credentials: QoderEndpointCredentials,
+  signal?: AbortSignal,
 ): Promise<QoderRegionEndpoints | undefined> {
   const url = getRegionEndpointsURL(mode);
   try {
@@ -222,8 +223,12 @@ export async function fetchQoderRegionEndpoints(
     const response = await fetch(url, {
       method: "GET",
       headers: { Accept: "application/json", ...headers },
+      signal,
     });
-    if (!response.ok) return undefined;
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      return undefined;
+    }
     const text = await response.text();
     let payload: unknown;
     try {
@@ -233,6 +238,7 @@ export async function fetchQoderRegionEndpoints(
     }
     return parseQoderRegionEndpoints(payload);
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
@@ -240,10 +246,12 @@ export async function fetchQoderRegionEndpoints(
 async function getRegionEndpoints(
   mode: QoderMode,
   credentials: QoderEndpointCredentials,
+  signal?: AbortSignal,
 ): Promise<QoderRegionEndpoints | undefined> {
   const cached = discovered.get(mode);
   if (cached && Date.now() - cached.at <= CACHE_TTL_MS) return cached.endpoints;
-  const endpoints = await fetchQoderRegionEndpoints(mode, credentials);
+  const endpoints = await fetchQoderRegionEndpoints(mode, credentials, signal);
+  signal?.throwIfAborted();
   if (!endpoints) return cached?.endpoints;
   discovered.set(mode, { at: Date.now(), endpoints });
   return endpoints;
@@ -277,11 +285,13 @@ export async function rotateChatEndpoint(
   mode: QoderMode,
   credentials: QoderEndpointCredentials | undefined,
   attempted: Set<string>,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   const current = normalizeBaseUrl(getQoderChatBaseUrl(mode));
   if (current) attempted.add(current);
 
-  const endpoints = credentials ? await getRegionEndpoints(mode, credentials) : undefined;
+  const endpoints = credentials ? await getRegionEndpoints(mode, credentials, signal) : undefined;
+  signal?.throwIfAborted();
   const candidates = chatEndpointCandidates(endpoints, getQoderBaseUrl(mode));
   const next = candidates.find((url) => !attempted.has(url));
   if (!next) return undefined;

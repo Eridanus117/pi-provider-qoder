@@ -58,7 +58,7 @@ export function decodePatRefresh(refresh: string): {
  *   POST /api/v1/jobToken/exchange { personal_token } -> { token, refresh_token, expires_at }
  * The exchange endpoint does not require a COSY signature.
  */
-export async function exchangeJobToken(pat: string, mode: QoderMode): Promise<PatExchangeResult> {
+export async function exchangeJobToken(pat: string, mode: QoderMode, signal?: AbortSignal): Promise<PatExchangeResult> {
   const res = await fetch(getQoderExchangeURL(mode), {
     method: "POST",
     headers: {
@@ -69,11 +69,12 @@ export async function exchangeJobToken(pat: string, mode: QoderMode): Promise<Pa
       "Cosy-ClientType": QODER_CLIENT_TYPE,
     },
     body: JSON.stringify({ personal_token: pat }),
+    signal,
   });
 
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Qoder PAT exchange failed: ${res.status} ${res.statusText}. ${text.slice(0, 200)}`);
+    void res.body?.cancel().catch(() => {});
+    throw new Error(`Qoder PAT exchange failed: status ${res.status}`);
   }
 
   const data = (await res.json()) as {
@@ -98,6 +99,7 @@ export async function exchangeJobToken(pat: string, mode: QoderMode): Promise<Pa
 export async function fetchUserInfo(
   jobToken: string,
   mode: QoderMode,
+  signal?: AbortSignal,
 ): Promise<{ userID: string; email: string; name: string }> {
   let userID = "";
   let email = "";
@@ -111,6 +113,7 @@ export async function fetchUserInfo(
         "Cosy-Version": QODER_OPENAPI_COSY_VERSION,
         "Cosy-ClientType": QODER_CLIENT_TYPE,
       },
+      signal,
     });
     if (res.ok) {
       const info = (await res.json()) as {
@@ -122,8 +125,12 @@ export async function fetchUserInfo(
       userID = info.id || "";
       email = info.email || "";
       name = info.name || info.username || "";
+    } else {
+      void res.body?.cancel().catch(() => {});
     }
-  } catch {}
+  } catch {
+    signal?.throwIfAborted();
+  }
   return { userID, email, name };
 }
 
@@ -134,10 +141,14 @@ export async function fetchUserInfo(
  * expiry. `refresh` is the job refresh token itself — the PAT is never
  * packed into it anymore.
  */
-export async function credentialsFromPat(pat: string, mode: QoderMode): Promise<OAuthCredentials> {
+export async function credentialsFromPat(
+  pat: string,
+  mode: QoderMode,
+  signal?: AbortSignal,
+): Promise<OAuthCredentials> {
   const region = getQoderRegionConfig(mode);
-  const { jobToken, jobRefreshToken, expiresAt } = await exchangeJobToken(pat, mode);
-  const { userID, email, name } = await fetchUserInfo(jobToken, mode);
+  const { jobToken, jobRefreshToken, expiresAt } = await exchangeJobToken(pat, mode, signal);
+  const { userID, email, name } = await fetchUserInfo(jobToken, mode, signal);
   const machineID = getMachineId();
 
   return {

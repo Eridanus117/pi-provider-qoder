@@ -25,8 +25,10 @@ import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
+import { readSseData } from "./sse.js";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "./thinking.js";
 import { transformMessagesForQoder, transformTools } from "./transform.js";
+import { readResponseText, sleepWithAbort, waitWithSignal, withRequestTimeout } from "./transport.js";
 
 /**
  * Qoder's scheduler reports a busy model as error code 10605. The official
@@ -47,6 +49,11 @@ const MODEL_BUSY_CODE = "10605";
 const DEFAULT_MODEL_BUSY_RETRIES = 2;
 const MAX_MODEL_BUSY_RETRIES = 10;
 const MODEL_BUSY_MAX_WAIT_MS = 5_000;
+const HTTP_RETRY_BASE_MS = 500;
+const CHAT_IDLE_TIMEOUT_MS = 120_000;
+const RECOVERY_REQUEST_TIMEOUT_MS = 15_000;
+const ERROR_BODY_TIMEOUT_MS = 2_000;
+const MAX_ERROR_BODY_BYTES = 16_384;
 
 /**
  * Static client-identity headers the official CLI sends on agent-chat calls
@@ -86,12 +93,24 @@ export class QoderDailyChatLimitError extends Error {
 /** A recovery-eligible "model busy" rejection from Qoder's queue scheduler. */
 class QoderModelBusyError extends Error {
   constructor(
-    message: string,
     readonly retryAfterMs: number | undefined,
-    readonly sawModelOutput = false,
+    readonly queue?: Extract<ModelBusyQueueSnapshot, { kind: "queued" }>,
   ) {
-    super(message);
-    this.name = "QoderModelBusyError";
+    super("Qoder model is busy (10605 RESOURCE_LIMIT)");
+  }
+}
+
+class QoderHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly detail: string,
+    readonly retryAfterMs?: number,
+  ) {
+    super(`Upstream status ${status}: ${detail}`);
+  }
+
+  get retryable(): boolean {
+    return (this.status === 429 && this.detail === "rate limit") || this.detail === "server error";
   }
 }
 
@@ -104,7 +123,11 @@ type ModelBusyQueueSnapshot =
       queueType?: string;
     };
 
-/** Parse `unknown | JSON string` layers until an object is found (bounded). */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Parse nested Qoder JSON strings until an object is found (bounded). */
 function parseJsonObject(value: unknown, depth = 0): Record<string, unknown> | undefined {
   if (depth > 4) return undefined;
   if (typeof value === "string") {
@@ -114,9 +137,34 @@ function parseJsonObject(value: unknown, depth = 0): Record<string, unknown> | u
       return undefined;
     }
   }
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+  return isObject(value) ? value : undefined;
+}
+
+function parseRetryAfter(value?: string | null): number | undefined {
+  const hint = value?.trim();
+  if (!hint) return undefined;
+  if (/^\d+$/.test(hint)) return Math.min(Number(hint) * 1000, Number.MAX_SAFE_INTEGER);
+  // HTTP-date also permits the two legacy formats, all of which start with a weekday.
+  if (!/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat)(?:[a-z]+,|,|\s)/i.test(hint)) return undefined;
+  const date = Date.parse(hint);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+function responseDetail(status: number, body: unknown): string {
+  const text = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
+  if ((status === 401 || status === 403) && isLapsedAuthError(text)) return "Login expired (code 105)";
+  if (/session blocked/i.test(text)) return "Session blocked";
+  if (/context_length_exceeded|maximum context length|prompt (?:is )?too long|exceeds the context window/i.test(text)) {
+    return "prompt is too long";
+  }
+  if (status === 429)
+    return /insufficient_quota|quota exceeded|billing|out of budget/i.test(text) ? "quota exceeded" : "rate limit";
+  if (status >= 500) return "server error";
+  return "request rejected";
+}
+
+function tokenCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 /**
@@ -188,31 +236,10 @@ export function parseModelBusyRejection(body: unknown): ModelBusyQueueSnapshot |
 export function formatQueuedBusyError(snapshot: Extract<ModelBusyQueueSnapshot, { kind: "queued" }>): Error {
   const waitSeconds = Math.round(snapshot.waitMs / 1000);
   const ahead = snapshot.queueCount !== undefined ? `, ${snapshot.queueCount} ahead` : "";
-  const tier = snapshot.queueType ? ` (${snapshot.queueType})` : "";
+  const tier = snapshot.queueType && /^p\d{1,2}$/.test(snapshot.queueType) ? ` (${snapshot.queueType})` : "";
   return new Error(
     `Qoder model is busy: request queued (10605 CALL_COUNT_LIMIT${tier}${ahead}, ~${waitSeconds}s wait, rate limit, retry-after-ms=${snapshot.waitMs})`,
   );
-}
-
-/** Sleep that rejects as soon as the caller aborts. */
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error("Aborted"));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Aborted"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 interface ToolCallCandidates {
@@ -275,34 +302,15 @@ function retireCompleteCandidates(toolCalls: ToolCallAggregation, candidates: To
 const TOOL_ARGUMENT_STRUCTURE = /["\\{}[\]]/g;
 const NON_JSON_WHITESPACE = /[^ \t\r\n]/;
 
-/**
- * A tool call that cannot be turned into an executable call: arguments that
- * never parse, or an identity that never arrived. When a payload was also
- * dropped, the caller treats it as the transport failure it is; without one it
- * stays the plain argument error it always was.
- */
 class UnusableToolCallError extends Error {}
 
 function invalidToolArguments(state: ToolCallState): Error {
   return new UnusableToolCallError(`Invalid or incomplete tool-call JSON (characters=${state.argumentLength})`);
 }
 
-/**
- * Wording is load-bearing: pi-ai classifies assistant errors by message text,
- * and `invalid` (in the plain argument error above) is an explicit
- * non-retryable signal, while `server error` is a retryable one. A stream the
- * gateway cut leaves nothing executable behind, so the host should replay the
- * turn instead of ending the session.
- *
- * The message carries no diagnostic counts: a bare status-code-like token in
- * it (for example, an argument length that happens to be 403) would let a
- * host that vetoes bare 403 as an auth failure classify this retryable
- * failure as non-retryable. Counts live only in the QODER_DEBUG log at the
- * call site, never in the classified message.
- */
-function lostToolArgumentStream(): Error {
-  return new Error("Qoder server error: tool-call argument stream was cut off (unparseable upstream payload)");
-}
+// Keep the host's retry classification independent of upstream text and counts.
+const LOST_TOOL_ARGUMENT_STREAM =
+  "Qoder server error: tool-call argument stream was cut off (unparseable upstream payload)";
 
 // Only locate a possible root-object boundary here. JSON.parse remains the
 // authority on grammar; scanning each new fragment avoids parsing prefixes.
@@ -360,8 +368,6 @@ function parseToolArguments(state: ToolCallState): ToolCall["arguments"] {
     try {
       args = JSON.parse(state.argumentChunks.join(""));
     } catch {
-      // Do not let the malformed-SSE SyntaxError handler swallow this failure,
-      // and never include the parser's message (which can expose arguments).
       throw invalidToolArguments(state);
     }
   }
@@ -530,8 +536,8 @@ export function streamQoder(
     try {
       const providerMode = model.provider === "qoder-cn" ? "cn" : "global";
       const region = getQoderRegionConfig(providerMode);
-      let accessToken = options?.apiKey;
-      if (!accessToken) {
+      const initialToken = options?.apiKey;
+      if (!initialToken) {
         throw new Error(
           providerMode === "cn"
             ? "Qoder CN credentials not set. Run /login qoder-cn or set QODERCN_PERSONAL_ACCESS_TOKEN."
@@ -539,11 +545,23 @@ export function streamQoder(
         );
       }
 
+      let accessToken = initialToken;
+      const caller = options?.signal;
+      const requestedTimeout = options?.timeoutMs;
+      const timeoutMs =
+        typeof requestedTimeout === "number" && Number.isFinite(requestedTimeout) && requestedTimeout >= 1
+          ? Math.min(requestedTimeout, 2_147_483_647)
+          : CHAT_IDLE_TIMEOUT_MS;
+      const recoveryTimeoutMs = Math.min(timeoutMs, RECOVERY_REQUEST_TIMEOUT_MS);
+
       // Resolve the real Qoder identity from the job token. OMP keeps login
       // credentials in its own agent.db, not in ~/.pi/agent/auth.json, so a
       // cache miss would otherwise send uid "qoder-user" and Qoder CN rejects
       // it with "Login expired" (105).
-      const ident = await resolveQoderIdentity(accessToken, model.provider, providerMode);
+      const ident = await withRequestTimeout(caller, recoveryTimeoutMs, (signal, arm) => {
+        arm("Qoder identity lookup");
+        return resolveQoderIdentity(accessToken, model.provider, providerMode, signal);
+      });
       const userID = ident.userID || "qoder-user";
       const name = ident.name || region.userNameFallback;
       const email = ident.email || region.userEmailFallback;
@@ -746,7 +764,8 @@ export function streamQoder(
         },
       };
 
-      let chatURL = getQoderChatURL(providerMode);
+      let chatBase = getQoderChatBaseUrl(providerMode);
+      let chatURL = getQoderChatURL(providerMode, chatBase);
       const attemptedChatBases = new Set<string>();
       let switchedChatEndpoint = false;
       let chatEndpointSwitches = 0;
@@ -775,13 +794,23 @@ export function streamQoder(
           : MODEL_BUSY_MAX_WAIT_MS;
 
       let encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
-      let headers = buildAuthHeaders(encodedBytes, chatURL, {
-        userID,
-        authToken: accessToken,
-        name,
-        email,
-        machineID,
-      });
+      const signRequest = () =>
+        buildAuthHeaders(encodedBytes, chatURL, {
+          userID,
+          authToken: accessToken,
+          name,
+          email,
+          machineID,
+        });
+      let headers = signRequest();
+      const prepareRetry = () => {
+        // The official CLI rotates these IDs together and keeps request_set_id.
+        const nextId = crypto.randomUUID();
+        reqBody.request_id = nextId;
+        reqBody.chat_record_id = nextId;
+        encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
+        headers = signRequest();
+      };
 
       const thinkingEnabled = (options?.reasoning as unknown) !== false && (options?.reasoning as unknown) !== "off";
 
@@ -796,12 +825,9 @@ export function streamQoder(
       // queue that never drains cannot wait forever (see the queued branch).
       let queueWaitSpentMs = 0;
 
-      const runAttempt = async (): Promise<void> => {
-        // Reset every mutable output field BEFORE the request: a failed attempt
-        // may otherwise leak metadata, usage (including Qoder credits) or a
-        // finish_reason into the attempt that succeeds, or into the terminal
-        // error when the next attempt fails at fetch/HTTP level.
-        options?.signal?.throwIfAborted();
+      let sawModelOutput = false;
+
+      const runAttempt = async (signal: AbortSignal, armTimeout: (phase?: string) => void) => {
         output.stopReason = "stop";
         output.errorMessage = undefined;
         output.responseId = undefined;
@@ -814,7 +840,10 @@ export function streamQoder(
           totalTokens: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         };
+        sawModelOutput = false;
+        droppedPayloads = 0;
 
+        armTimeout("response headers");
         const response = await fetch(chatURL, {
           method: "POST",
           headers: {
@@ -828,26 +857,40 @@ export function streamQoder(
             ...headers,
           },
           body: encodedBytes as unknown as BodyInit,
-          signal: options?.signal,
+          signal,
+        }).catch(() => {
+          signal.throwIfAborted();
+          throw new Error("Qoder network error while opening the chat response");
         });
+        armTimeout();
 
         if (!response.ok) {
-          const errText = await response.text();
-          if (isDailyChatLimitRejection(errText)) {
-            // The same 110 rejection can also arrive as a plain HTTP error
-            // instead of an SSE envelope; rotate nodes for it the same way.
-            // The response headers just arrived, so no model output has been
-            // seen yet and the retry is safe.
-            throw new QoderDailyChatLimitError(`Upstream status ${response.status}: ${errText}`, false);
+          const hint = parseRetryAfter(response.headers.get("retry-after"));
+          let errText = "";
+          if (response.status >= 400 && response.status < 500) {
+            errText = await withRequestTimeout(
+              signal,
+              Math.min(timeoutMs, ERROR_BODY_TIMEOUT_MS),
+              (bodySignal, arm) => {
+                arm("error response body");
+                return readResponseText(response.body, bodySignal, MAX_ERROR_BODY_BYTES);
+              },
+            ).catch(() => {
+              signal.throwIfAborted();
+              return "";
+            });
+          } else {
+            void response.body?.cancel().catch(() => {});
           }
-          throw new Error(`Qoder API request failed: ${response.status} ${response.statusText}. Response: ${errText}`);
+          if (isDailyChatLimitRejection(errText)) {
+            throw new QoderDailyChatLimitError(
+              `Upstream status ${response.status}: Billing daily count exceeded (code 110)`,
+            );
+          }
+          throw new QoderHttpError(response.status, responseDetail(response.status, errText), hint);
         }
 
-        const reader = response.body?.getReader();
-        if (!reader) throw new Error("No response body");
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let bufferStart = 0;
+        if (!response.body) throw new Error("Qoder server error: empty response body");
 
         let contentBlockIndex = -1;
         let thinkingBlockIndex = -1;
@@ -859,410 +902,349 @@ export function streamQoder(
 
         const thinkingParser = thinkingEnabled ? new ThinkingTagParser(output, stream) : null;
 
-        let sawModelOutput = false;
-        // A `data:` payload the gateway or a proxy cut in half is dropped below.
-        // Counted per attempt (declared outside): a dropped payload silently
-        // shortens tool-call arguments, and the turn must not die as an
-        // unrelated argument error.
-        droppedPayloads = 0;
-
-        // `data: [DONE]` is the end of the response. Break the read loop too, not
-        // just the line loop: Qoder's gateway keeps the HTTP body open after the
-        // sentinel, so waiting for `done` from reader.read() hung until the
-        // server or the OS eventually closed the socket. The full reply had
-        // already been streamed by then, so the agent looked stuck with no error.
         let sawDone = false;
+        let sawFinish = false;
 
-        try {
-          while (!sawDone) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            // Drop consumed prefix before appending so we do not keep growing a
-            // dead head of the string across chunks.
-            if (bufferStart > 0) {
-              buffer = buffer.substring(bufferStart);
-              bufferStart = 0;
+        for await (const { data, errorEvent } of readSseData(response.body, signal, () =>
+          armTimeout("response body"),
+        )) {
+          if (!errorEvent && data === "[DONE]") {
+            sawDone = true;
+            break;
+          }
+          const envelope = parseJsonObject(data);
+          if (!envelope) {
+            if (errorEvent) throw new Error("Qoder upstream error event");
+            if (data.startsWith("{")) droppedPayloads++;
+            continue;
+          }
+          const statusValue = envelope.statusCodeValue ?? 200;
+          const status =
+            typeof statusValue === "string" && /^\d{3}$/.test(statusValue) ? Number(statusValue) : statusValue;
+          if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
+            droppedPayloads++;
+            continue;
+          }
+          if (status >= 300 || status < 200) {
+            const busy = parseModelBusyRejection(envelope.body);
+            if (busy) {
+              throw new QoderModelBusyError(
+                busy.kind === "ready" ? busy.retryAfterMs : 0,
+                busy.kind === "queued" ? busy : undefined,
+              );
             }
-            buffer += decoder.decode(value, { stream: true });
+            if (isDailyChatLimitRejection(envelope.body)) {
+              throw new QoderDailyChatLimitError(
+                `Upstream status ${status}: Billing daily count exceeded (code 110)`,
+                sawModelOutput,
+              );
+            }
+            const entries = isObject(envelope.headers) ? Object.entries(envelope.headers) : [];
+            const field = entries.find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+            const value = Array.isArray(field) ? field[0] : field;
+            const hint = parseRetryAfter(typeof value === "string" ? value : response.headers?.get("retry-after"));
+            throw new QoderHttpError(status, responseDetail(status, envelope.body), hint);
+          }
 
-            while (true) {
-              const lineEnd = buffer.indexOf("\n", bufferStart);
-              if (lineEnd === -1) break;
-
-              const line = buffer.substring(bufferStart, lineEnd).trim();
-              bufferStart = lineEnd + 1;
-
-              if (!line.startsWith("data:")) continue;
-
-              const dataStr = line.substring(5).trim();
-              if (dataStr === "[DONE]") {
-                sawDone = true;
-                break;
+          if (errorEvent || envelope.error || envelope.type === "error") throw new Error("Qoder upstream error event");
+          if (envelope.body === "[DONE]") {
+            sawDone = true;
+            break;
+          }
+          if (envelope.body == null || envelope.body === "") continue;
+          const inner = parseJsonObject(envelope.body);
+          if (!inner) {
+            droppedPayloads++;
+            continue;
+          }
+          if (inner.error || inner.type === "error") throw new Error("Qoder upstream error event");
+          if (typeof inner.id === "string") output.responseId = inner.id;
+          if (typeof inner.model === "string") output.responseModel = inner.model;
+          if (isObject(inner.usage)) {
+            applyQoderCredits(output.usage, inner.usage, model.provider === "qoder-cn" ? "qoder-cn" : "qoder");
+            const u = inner.usage as {
+              prompt_tokens?: number;
+              completion_tokens?: number;
+              total_tokens?: number;
+              completion_tokens_details?: { reasoning_tokens?: number };
+              prompt_tokens_details?: {
+                cacheable_tokens?: number;
+                cached_tokens?: number;
+                cache_write_tokens?: number;
+              };
+            };
+            // pi-core computes `promptTokens = input + cacheRead + cacheWrite`
+            // (Anthropic convention: `input` EXCLUDES cached/written tokens).
+            // Qoder follows OpenAI semantics where `prompt_tokens` INCLUDES
+            // `cached_tokens`, so subtract cacheRead (and cache_write_tokens
+            // when reported) to match the contract pi-ai's own OpenAI
+            // provider uses. `cacheable_tokens` is a capacity metric, not a
+            // write count (it is 0 even on first-turn writes), so it is NOT
+            // mapped to cacheWrite.
+            const promptTokens = tokenCount(u.prompt_tokens);
+            const cacheReadTokens = tokenCount(u.prompt_tokens_details?.cached_tokens);
+            const cacheWriteTokens = tokenCount(u.prompt_tokens_details?.cache_write_tokens);
+            output.usage.input = Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
+            output.usage.output = tokenCount(u.completion_tokens);
+            output.usage.totalTokens = tokenCount(u.total_tokens);
+            output.usage.cacheRead = cacheReadTokens;
+            output.usage.cacheWrite = cacheWriteTokens;
+          }
+          if (inner.choices != null && !Array.isArray(inner.choices)) {
+            droppedPayloads++;
+            continue;
+          }
+          if (Array.isArray(inner.choices) && inner.choices.length > 0) {
+            const choice: unknown = inner.choices[0];
+            if (!isObject(choice) || (choice.delta != null && !isObject(choice.delta))) {
+              droppedPayloads++;
+              continue;
+            }
+            const delta = choice.delta;
+            if (isObject(delta)) {
+              if (
+                (delta.content != null && typeof delta.content !== "string") ||
+                (delta.reasoning_content != null && typeof delta.reasoning_content !== "string") ||
+                (delta.tool_calls != null && !Array.isArray(delta.tool_calls))
+              ) {
+                throw new Error("Qoder server error: malformed model delta");
+              }
+              // Any raw generation field ends recovery for this stream: a
+              // retry could duplicate text, thinking, or tool arguments
+              // (including fragments still buffered in the tag parser).
+              if (
+                delta.reasoning_content ||
+                delta.content ||
+                (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)
+              ) {
+                sawModelOutput = true;
+              }
+              // 1. Process reasoning/thinking content (API reasoning)
+              if (delta.reasoning_content) {
+                // Qoder's backend sometimes routes a literal `<thinking>`
+                // opener into reasoning_content (with the matching
+                // `</thinking>` closer landing in the content stream), and
+                // sometimes leaks unparsed DSML tool-call markup there. Strip
+                // both so the thinking block stays clean, matching the SDK's
+                // ContentBlock model.
+                rawReasoningTail = (rawReasoningTail + delta.reasoning_content).slice(-512);
+                const reasoningChunk = stripDsmlResidue(stripThinkingTags(delta.reasoning_content));
+                if (reasoningChunk) {
+                  if (thinkingBlockIndex === -1) {
+                    thinkingBlockIndex = output.content.length;
+                    output.content.push({ type: "thinking", thinking: "" });
+                    stream.push({ type: "thinking_start", contentIndex: thinkingBlockIndex, partial: output });
+                  }
+                  const block = output.content[thinkingBlockIndex] as ThinkingContent;
+                  block.thinking += reasoningChunk;
+                  stream.push({
+                    type: "thinking_delta",
+                    contentIndex: thinkingBlockIndex,
+                    delta: reasoningChunk,
+                    partial: output,
+                  });
+                }
               }
 
-              // Which JSON the SyntaxError came from decides whether the line
-              // was noise (envelope) or lost model output (payload).
-              let parsePhase: "envelope" | "payload" = "envelope";
-              try {
-                const envelope = JSON.parse(dataStr);
-                if (envelope.statusCodeValue && envelope.statusCodeValue !== 200) {
-                  const busy = parseModelBusyRejection(envelope.body);
-                  if (busy?.kind === "ready") {
-                    throw new QoderModelBusyError(
-                      `Upstream status ${envelope.statusCodeValue}: ${envelope.body}`,
-                      busy.retryAfterMs,
-                      sawModelOutput,
-                    );
-                  }
-                  if (busy?.kind === "queued") {
-                    // A queued rejection that arrives after partial output
-                    // must not be host-retried: re-running the turn would
-                    // duplicate the content already emitted.
-                    if (sawModelOutput) {
-                      throw new Error("Qoder model rejected the request after partial output (10605 RESOURCE_LIMIT)");
-                    }
-                    // Mirror the official CLI: a queued request waits on the
-                    // scheduler instead of failing the turn. Poll queue/status
-                    // until the slot frees, then fall through to the recovery
-                    // re-send below (new request_id, same request_set_id).
-                    // The wait budget is shared across attempts, so a queue
-                    // that never drains still ends as the terminal queued
-                    // error the host can reschedule.
-                    const remainingQueueMs = QUEUE_MAX_WAIT_MS - queueWaitSpentMs;
-                    if (remainingQueueMs > 0) {
-                      // Narrow the (always-set) token for the nested closure:
-                      // TS cannot carry the outer guard into runAttempt.
-                      const chatToken = accessToken;
-                      if (!chatToken) throw new Error("Qoder credentials not set.");
-                      const { ready, waitedMs } = await waitForQueueSlot({
-                        baseUrl: getQoderChatBaseUrl(providerMode),
-                        recordID,
-                        modelKey: qoderModel,
-                        queueType: busy.queueType,
-                        buildHeaders: (url) => ({
-                          "Content-Type": "application/json",
-                          ...QODER_CLI_CHAT_HEADERS,
-                          ...buildAuthHeaders(null, url, {
-                            userID,
-                            authToken: chatToken,
-                            name,
-                            email,
-                            machineID,
-                          }),
-                          "X-Model-Key": qoderModel,
-                          // The chat POST does not carry these; the queue
-                          // poll does (observed on the CLI's status GET).
-                          "X-Request-ID": crypto.randomUUID(),
-                          "X-Session-ID": sessionID,
-                        }),
-                        signal: options?.signal,
-                        maxWaitMs: remainingQueueMs,
-                      });
-                      queueWaitSpentMs += waitedMs;
-                      if (ready) {
-                        throw new QoderModelBusyError(
-                          "Qoder model queue slot ready (10605 RESOURCE_LIMIT)",
-                          0,
-                          sawModelOutput,
-                        );
-                      }
-                    }
-                    throw formatQueuedBusyError(busy);
-                  }
-                  if (isDailyChatLimitRejection(envelope.body)) {
-                    // Another chat node may still serve this account; the
-                    // wrapper below switches and retries once per node.
-                    throw new QoderDailyChatLimitError(
-                      `Upstream status ${envelope.statusCodeValue}: ${envelope.body}`,
-                      sawModelOutput,
-                    );
-                  }
-                  throw new Error(`Upstream status ${envelope.statusCodeValue}: ${envelope.body}`);
+              // 2. Process text content
+              if (delta.content) {
+                // End API thinking block if active
+                if (thinkingBlockIndex !== -1) {
+                  const block = output.content[thinkingBlockIndex] as ThinkingContent;
+                  stream.push({
+                    type: "thinking_end",
+                    contentIndex: thinkingBlockIndex,
+                    content: block.thinking,
+                    partial: output,
+                  });
+                  thinkingBlockIndex = -1;
                 }
 
-                const innerStr = envelope.body;
-                // The gateway sends the sentinel wrapped in an envelope
-                // (`body: "[DONE]"`) as well as bare, and both mean the reply is
-                // over, so both have to end the read loop.
-                if (innerStr === "[DONE]") {
-                  sawDone = true;
-                  break;
+                if (thinkingParser) {
+                  thinkingParser.processChunk(delta.content);
+                  if (toolCalls?.lastToolState) refreshToolIndexes(output, toolCalls);
+                } else {
+                  if (contentBlockIndex === -1) {
+                    contentBlockIndex = output.content.length;
+                    output.content.push({ type: "text", text: "" });
+                    stream.push({ type: "text_start", contentIndex: contentBlockIndex, partial: output });
+                  }
+                  const block = output.content[contentBlockIndex] as TextContent;
+                  block.text += delta.content;
+                  stream.push({
+                    type: "text_delta",
+                    contentIndex: contentBlockIndex,
+                    delta: delta.content,
+                    partial: output,
+                  });
                 }
-                if (!innerStr) continue;
+              }
 
-                parsePhase = "payload";
-                const inner = JSON.parse(innerStr);
-                if (inner.id) output.responseId = inner.id as string;
-                if (inner.model) output.responseModel = inner.model as string;
-                if (inner.usage) {
-                  applyQoderCredits(output.usage, inner.usage, model.provider === "qoder-cn" ? "qoder-cn" : "qoder");
-                  const u = inner.usage as {
-                    prompt_tokens?: number;
-                    completion_tokens?: number;
-                    total_tokens?: number;
-                    completion_tokens_details?: { reasoning_tokens?: number };
-                    prompt_tokens_details?: {
-                      cacheable_tokens?: number;
-                      cached_tokens?: number;
-                      cache_write_tokens?: number;
-                    };
+              // 3. Process tool calls
+              if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
+                for (const tc of delta.tool_calls as unknown[]) {
+                  if (
+                    !isObject(tc) ||
+                    (tc.function != null && !isObject(tc.function)) ||
+                    (tc.index != null &&
+                      (typeof tc.index !== "number" || !Number.isSafeInteger(tc.index) || tc.index < 0))
+                  ) {
+                    throw new UnusableToolCallError("Invalid tool-call entry");
+                  }
+                  const fn = isObject(tc.function) ? tc.function : undefined;
+                  const id = tc.id ?? "";
+                  const name = fn?.name ?? "";
+                  const argDelta = fn?.arguments ?? "";
+                  if (typeof id !== "string" || typeof name !== "string") {
+                    throw new UnusableToolCallError("Tool-call identity conflict: invalid metadata");
+                  }
+                  if (typeof argDelta !== "string")
+                    throw new UnusableToolCallError("Invalid tool-call argument fragment");
+                  if (!id && !name && !argDelta) continue;
+
+                  toolCalls ??= {
+                    states: [],
+                    byId: new Map(),
+                    byIndex: new Map(),
+                    unscopedCandidates: new Set(),
+                    statesByBlock: new Map(),
                   };
-                  // pi-core computes `promptTokens = input + cacheRead + cacheWrite`
-                  // (Anthropic convention: `input` EXCLUDES cached/written tokens).
-                  // Qoder follows OpenAI semantics where `prompt_tokens` INCLUDES
-                  // `cached_tokens`, so subtract cacheRead (and cache_write_tokens
-                  // when reported) to match the contract pi-ai's own OpenAI
-                  // provider uses. `cacheable_tokens` is a capacity metric, not a
-                  // write count (it is 0 even on first-turn writes), so it is NOT
-                  // mapped to cacheWrite.
-                  const promptTokens = u.prompt_tokens ?? 0;
-                  const cacheReadTokens = u.prompt_tokens_details?.cached_tokens ?? 0;
-                  const cacheWriteTokens = u.prompt_tokens_details?.cache_write_tokens ?? 0;
-                  output.usage.input = Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
-                  output.usage.output = u.completion_tokens ?? 0;
-                  output.usage.totalTokens = u.total_tokens ?? 0;
-                  output.usage.cacheRead = cacheReadTokens;
-                  output.usage.cacheWrite = cacheWriteTokens;
-                }
-                if (inner.choices && inner.choices.length > 0) {
-                  const choice = inner.choices[0];
-                  const delta = choice.delta;
-
-                  if (delta) {
-                    // Any raw generation field ends recovery for this stream: a
-                    // retry could duplicate text, thinking, or tool arguments
-                    // (including fragments still buffered in the tag parser).
-                    if (
-                      delta.reasoning_content ||
-                      delta.content ||
-                      (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)
-                    ) {
-                      sawModelOutput = true;
+                  const index = typeof tc.index === "number" ? tc.index : undefined;
+                  let candidates: ToolCallCandidates | undefined;
+                  if (index !== undefined) {
+                    candidates = toolCalls.byIndex.get(index);
+                    if (!candidates) {
+                      candidates = { states: new Set(), complete: new Set(), unique: undefined };
+                      toolCalls.byIndex.set(index, candidates);
                     }
-                    // 1. Process reasoning/thinking content (API reasoning)
-                    if (delta.reasoning_content) {
-                      // Qoder's backend sometimes routes a literal `<thinking>`
-                      // opener into reasoning_content (with the matching
-                      // `</thinking>` closer landing in the content stream), and
-                      // sometimes leaks unparsed DSML tool-call markup there. Strip
-                      // both so the thinking block stays clean, matching the SDK's
-                      // ContentBlock model.
-                      rawReasoningTail = (rawReasoningTail + delta.reasoning_content).slice(-512);
-                      const reasoningChunk = stripDsmlResidue(stripThinkingTags(delta.reasoning_content));
-                      if (reasoningChunk) {
-                        if (thinkingBlockIndex === -1) {
-                          thinkingBlockIndex = output.content.length;
-                          output.content.push({ type: "thinking", thinking: "" });
-                          stream.push({ type: "thinking_start", contentIndex: thinkingBlockIndex, partial: output });
-                        }
-                        const block = output.content[thinkingBlockIndex] as ThinkingContent;
-                        block.thinking += reasoningChunk;
-                        stream.push({
-                          type: "thinking_delta",
-                          contentIndex: thinkingBlockIndex,
-                          delta: reasoningChunk,
-                          partial: output,
-                        });
-                      }
+                  }
+                  let state = id ? toolCalls.byId.get(id) : undefined;
+                  let associated = !!state && !!candidates && candidates.states.has(state);
+                  if (id && candidates && !associated && candidates.complete.size > 0) {
+                    retireCompleteCandidates(toolCalls, candidates);
+                  }
+                  const available = candidates?.states ?? toolCalls.unscopedCandidates;
+                  if (!state) {
+                    const only =
+                      available.size === 1
+                        ? candidates
+                          ? candidates.unique
+                          : available.values().next().value
+                        : undefined;
+                    if (!id && available.size > 1) {
+                      throw new Error(`Ambiguous tool-call continuation (candidates=${available.size})`);
                     }
-
-                    // 2. Process text content
-                    if (delta.content) {
-                      // End API thinking block if active
-                      if (thinkingBlockIndex !== -1) {
-                        const block = output.content[thinkingBlockIndex] as ThinkingContent;
-                        stream.push({
-                          type: "thinking_end",
-                          contentIndex: thinkingBlockIndex,
-                          content: block.thinking,
-                          partial: output,
-                        });
-                        thinkingBlockIndex = -1;
-                      }
-
-                      if (thinkingParser) {
-                        thinkingParser.processChunk(delta.content);
-                        if (toolCalls?.lastToolState) refreshToolIndexes(output, toolCalls);
-                      } else {
-                        if (contentBlockIndex === -1) {
-                          contentBlockIndex = output.content.length;
-                          output.content.push({ type: "text", text: "" });
-                          stream.push({ type: "text_start", contentIndex: contentBlockIndex, partial: output });
-                        }
-                        const block = output.content[contentBlockIndex] as TextContent;
-                        block.text += delta.content;
-                        stream.push({
-                          type: "text_delta",
-                          contentIndex: contentBlockIndex,
-                          delta: delta.content,
-                          partial: output,
-                        });
-                      }
+                    // An explicit new ID never overwrites another identity.
+                    // Only a unique, still-unidentified provisional can bind.
+                    if (only && (!id || !only.id)) {
+                      state = only;
+                      associated = candidates !== undefined;
+                    } else {
+                      state = {
+                        argumentChunks: [],
+                        argumentLength: 0,
+                        depth: 0,
+                        inString: false,
+                        escaped: false,
+                        complete: false,
+                        id: "",
+                        name: "",
+                        contentIndex: -1,
+                        candidates: new Set(),
+                        unindexed: index === undefined,
+                      };
+                      toolCalls.states.push(state);
                     }
-
-                    // 3. Process tool calls
-                    if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
-                      for (const tc of delta.tool_calls) {
-                        const id = tc.id || "";
-                        const name = tc.function?.name || "";
-                        const argDelta = tc.function?.arguments ?? "";
-                        if (typeof id !== "string" || typeof name !== "string") {
-                          throw new Error("Tool-call identity conflict: invalid metadata");
-                        }
-                        if (typeof argDelta !== "string") throw new Error("Invalid tool-call argument fragment");
-                        if (!id && !name && !argDelta) continue;
-
-                        toolCalls ??= {
-                          states: [],
-                          byId: new Map(),
-                          byIndex: new Map(),
-                          unscopedCandidates: new Set(),
-                          statesByBlock: new Map(),
-                        };
-                        const index = typeof tc.index === "number" ? tc.index : undefined;
-                        let candidates: ToolCallCandidates | undefined;
-                        if (index !== undefined) {
-                          candidates = toolCalls.byIndex.get(index);
-                          if (!candidates) {
-                            candidates = { states: new Set(), complete: new Set(), unique: undefined };
-                            toolCalls.byIndex.set(index, candidates);
-                          }
-                        }
-                        let state = id ? toolCalls.byId.get(id) : undefined;
-                        let associated = !!state && !!candidates && candidates.states.has(state);
-                        if (id && candidates && !associated && candidates.complete.size > 0) {
-                          retireCompleteCandidates(toolCalls, candidates);
-                        }
-                        const available = candidates?.states ?? toolCalls.unscopedCandidates;
-                        if (!state) {
-                          const only =
-                            available.size === 1
-                              ? candidates
-                                ? candidates.unique
-                                : available.values().next().value
-                              : undefined;
-                          if (!id && available.size > 1) {
-                            throw new Error(`Ambiguous tool-call continuation (candidates=${available.size})`);
-                          }
-                          // An explicit new ID never overwrites another identity.
-                          // Only a unique, still-unidentified provisional can bind.
-                          if (only && (!id || !only.id)) {
-                            state = only;
-                            associated = candidates !== undefined;
-                          } else {
-                            state = {
-                              argumentChunks: [],
-                              argumentLength: 0,
-                              depth: 0,
-                              inString: false,
-                              escaped: false,
-                              complete: false,
-                              id: "",
-                              name: "",
-                              contentIndex: -1,
-                              candidates: new Set(),
-                              unindexed: index === undefined,
-                            };
-                            toolCalls.states.push(state);
-                          }
-                        }
-                        if (name && state.name && name !== state.name) {
-                          throw new Error("Tool-call identity conflict: inconsistent name");
-                        }
-                        const newlyIdentified = !!id && !state.id;
-                        const newlyNamed = !!name && !state.name;
-                        if (newlyIdentified) {
-                          state.id = id;
-                          toolCalls.byId.set(id, state);
-                        }
-                        if (newlyNamed) state.name = name;
-                        if (!associated) {
-                          // Indexed continuations already have all three links.
-                          // Unindexed explicit IDs can reactivate retired states.
-                          toolCalls.unscopedCandidates.add(state);
-                          if (candidates) {
-                            state.unindexed = false;
-                            state.candidates.add(candidates);
-                            candidates.states.add(state);
-                            candidates.unique = candidates.states.size === 1 ? state : undefined;
-                            if (state.complete && state.id) candidates.complete.add(state);
-                          }
-                        }
-
-                        const wasComplete = state.complete;
-                        if (argDelta) appendToolArguments(state, argDelta);
-                        if (state.complete && state.id && (!wasComplete || newlyIdentified)) {
-                          // Each association is registered at most once on closure,
-                          // not revisited on every fragment or repeated ID.
-                          for (const scope of state.candidates) scope.complete.add(state);
-                        }
-
-                        if (!state.block && (state.id || state.name)) {
-                          state.block = { type: "toolCall", id: state.id, name: state.name, arguments: {} };
-                          state.contentIndex = output.content.length;
-                          output.content.push(state.block);
-                          toolCalls.statesByBlock.set(state.block, state);
-                          toolCalls.lastToolState = state;
-                          stream.push({ type: "toolcall_start", contentIndex: state.contentIndex, partial: output });
-                          // Argument-only provisional fragments have no content
-                          // position until this block exists. Replay them in order.
-                          for (const fragment of state.argumentChunks) {
-                            stream.push({
-                              type: "toolcall_delta",
-                              contentIndex: state.contentIndex,
-                              delta: fragment,
-                              partial: output,
-                            });
-                          }
-                        } else if (state.block) {
-                          if (newlyIdentified) state.block.id = state.id;
-                          if (newlyNamed) state.block.name = state.name;
-                          if (argDelta) {
-                            stream.push({
-                              type: "toolcall_delta",
-                              contentIndex: state.contentIndex,
-                              delta: argDelta,
-                              partial: output,
-                            });
-                          }
-                        }
-                      }
+                  }
+                  if (name && state.name && name !== state.name) {
+                    throw new Error("Tool-call identity conflict: inconsistent name");
+                  }
+                  const newlyIdentified = !!id && !state.id;
+                  const newlyNamed = !!name && !state.name;
+                  if (newlyIdentified) {
+                    state.id = id;
+                    toolCalls.byId.set(id, state);
+                  }
+                  if (newlyNamed) state.name = name;
+                  if (!associated) {
+                    // Indexed continuations already have all three links.
+                    // Unindexed explicit IDs can reactivate retired states.
+                    toolCalls.unscopedCandidates.add(state);
+                    if (candidates) {
+                      state.unindexed = false;
+                      state.candidates.add(candidates);
+                      candidates.states.add(state);
+                      candidates.unique = candidates.states.size === 1 ? state : undefined;
+                      if (state.complete && state.id) candidates.complete.add(state);
                     }
                   }
 
-                  if (choice.finish_reason) {
-                    // Preserve the real upstream finish_reason (e.g. "length",
-                    // "content_filter") instead of forcing "stop" later.
-                    output.stopReason = choice.finish_reason as AssistantMessage["stopReason"];
+                  const wasComplete = state.complete;
+                  if (argDelta) appendToolArguments(state, argDelta);
+                  if (state.complete && state.id && (!wasComplete || newlyIdentified)) {
+                    // Each association is registered at most once on closure,
+                    // not revisited on every fragment or repeated ID.
+                    for (const scope of state.candidates) scope.complete.add(state);
+                  }
+
+                  if (!state.block && (state.id || state.name)) {
+                    state.block = { type: "toolCall", id: state.id, name: state.name, arguments: {} };
+                    state.contentIndex = output.content.length;
+                    output.content.push(state.block);
+                    toolCalls.statesByBlock.set(state.block, state);
+                    toolCalls.lastToolState = state;
+                    stream.push({ type: "toolcall_start", contentIndex: state.contentIndex, partial: output });
+                    // Argument-only provisional fragments have no content
+                    // position until this block exists. Replay them in order.
+                    for (const fragment of state.argumentChunks) {
+                      stream.push({
+                        type: "toolcall_delta",
+                        contentIndex: state.contentIndex,
+                        delta: fragment,
+                        partial: output,
+                      });
+                    }
+                  } else if (state.block) {
+                    if (newlyIdentified) state.block.id = state.id;
+                    if (newlyNamed) state.block.name = state.name;
+                    if (argDelta) {
+                      stream.push({
+                        type: "toolcall_delta",
+                        contentIndex: state.contentIndex,
+                        delta: argDelta,
+                        partial: output,
+                      });
+                    }
                   }
                 }
-              } catch (e) {
-                // A single malformed SSE line shouldn't kill the stream — skip it.
-                // But a genuine upstream error (thrown below) must propagate to the
-                // outer catch and surface as stopReason="error", not be swallowed.
-                if (e instanceof SyntaxError) {
-                  // An unparseable envelope is keepalive noise. An unparseable
-                  // payload is model output we will never see; it has to be
-                  // accounted for, or the turn ends as an unexplained
-                  // "invalid arguments" failure that no retry policy covers.
-                  if (parsePhase === "payload") droppedPayloads += 1;
-                  if (process.env.QODER_DEBUG) {
-                    console.error("[pi-provider-qoder] skipping malformed SSE line:", dataStr.slice(0, 200));
-                  }
-                  continue;
-                }
-                throw e;
+              }
+            }
+            const finishReason = choice.finish_reason;
+            if (finishReason != null && finishReason !== "") {
+              sawFinish = true;
+              if (typeof finishReason !== "string") throw new Error("Qoder server error: unexpected finish reason");
+              switch (finishReason) {
+                case "stop":
+                case "length":
+                  output.stopReason = finishReason;
+                  break;
+                case "tool_calls":
+                case "function_call":
+                case "toolUse":
+                  output.stopReason = "toolUse";
+                  break;
+                case "content_filter":
+                  throw new Error("Qoder response rejected by content filter");
+                default:
+                  throw new Error("Qoder server error: unexpected finish reason");
               }
             }
           }
-        } finally {
-          // Release on DONE, abort, and identity/argument failures alike.
-          try {
-            await reader.cancel().catch(() => {});
-          } finally {
-            reader.releaseLock();
-          }
+        }
+
+        signal.throwIfAborted();
+        if (!sawDone && !sawFinish) {
+          throw new Error("Qoder server error: stream ended without a finish marker");
         }
 
         if (thinkingParser) {
@@ -1292,191 +1274,174 @@ export function streamQoder(
             // accumulator — reports the same failure the same way.
             parseToolArguments(state);
           }
-          // Map insertion order is the order calls first became identifiable,
-          // independent of sparse/reused upstream indexes and provisional buffers.
-          for (const [block, state] of toolCalls.statesByBlock) {
-            block.arguments = parseToolArguments(state);
-            stream.push({
-              type: "toolcall_end",
-              contentIndex: state.contentIndex,
-              toolCall: block,
-              partial: output,
-            });
-          }
-
           if (toolCalls.statesByBlock.size > 0 && output.stopReason !== "length") {
             output.stopReason = "toolUse";
           }
         }
-        // A turn the gateway stripped the tool call out of has no text and no tool
-        // call, so `stop` reads as a finished task: the agent loop ends the turn
-        // and the work dies with no error to retry. Report it instead.
-        if (isDegenerateDsmlTurn(output, rawReasoningTail)) {
-          output.stopReason = "error";
-          // "server error" is deliberate: pi-ai classifies an assistant error by
-          // matching its message (RETRYABLE_PROVIDER_ERROR_PATTERN), and that
-          // phrase is what makes the turn retryable instead of a dead end.
-          output.errorMessage =
-            "Qoder server error: degenerate model output (unparseable DSML tool-call markup, no tool call executed)";
-          stream.push({ type: "error", reason: "error", error: output });
-          stream.end();
-          return;
+        if (droppedPayloads > 0) {
+          if (process.env.QODER_DEBUG) console.error("[pi-provider-qoder] dropped SSE payloads:", droppedPayloads);
+          throw new Error("Qoder server error: unparseable upstream payload");
         }
-
-        // Otherwise keep whatever finish_reason set upstream (defaults to "stop").
-        // Never overwrite a meaningful finish_reason ("length", "content_filter",
-        // ...) with "stop".
-        stream.push({
-          type: "done",
-          reason: output.stopReason as Extract<AssistantMessage["stopReason"], "stop" | "length" | "toolUse">,
-          message: output,
-        });
-        stream.end();
+        if (isDegenerateDsmlTurn(output, rawReasoningTail)) {
+          throw new Error(
+            "Qoder server error: degenerate model output (unparseable DSML tool-call markup, no tool call executed)",
+          );
+        }
+        if (output.stopReason === "toolUse" && !toolCalls?.statesByBlock.size) {
+          throw new Error("Qoder server error: tool-call finish without a tool call");
+        }
+        if (output.content.length === 0 && output.stopReason !== "length") {
+          throw new Error("Qoder server error: empty model response");
+        }
+        return toolCalls;
       };
 
       for (let attempt = 0; ; attempt++) {
         try {
-          await runAttempt();
-          if (switchedChatEndpoint) {
-            // Only persist a node that actually served a request; a node that
-            // failed again during rotation is never written.
-            rememberChatBaseUrl(providerMode, getQoderChatBaseUrl(providerMode));
+          const toolCalls = await withRequestTimeout(caller, timeoutMs, runAttempt);
+          caller?.throwIfAborted();
+          // The whole stream and every call are valid before any call is executable.
+          if (toolCalls) {
+            for (const [block, state] of toolCalls.statesByBlock) {
+              block.arguments = parseToolArguments(state);
+              stream.push({ type: "toolcall_end", contentIndex: state.contentIndex, toolCall: block, partial: output });
+            }
           }
+          stream.push({
+            type: "done",
+            reason: output.stopReason as Extract<AssistantMessage["stopReason"], "stop" | "length" | "toolUse">,
+            message: output,
+          });
+          stream.end();
+          if (switchedChatEndpoint) rememberChatBaseUrl(providerMode, chatBase);
           return;
         } catch (e) {
-          // A chat Qoder answers 401/403 "Login expired" (105) is sent again
-          // once, after one renewal — magpie's `relogin`, bounded here to a
-          // single retry per turn and only before any model output, so a
-          // retry never duplicates streamed text. The renewal runs on the
-          // stored session (auth.json); under OMP the host owns the
-          // credentials in agent.db instead, so there is nothing to renew
-          // from here and the original error stands.
-          if (!relogged && output.content.length === 0 && isLapsedAuthError(e)) {
+          caller?.throwIfAborted();
+          if (!relogged && !sawModelOutput && e instanceof QoderHttpError && isLapsedAuthError(e)) {
             const stored = getCachedCredentials("", model.provider);
             if (stored?.access) {
               try {
-                const renewed = await refreshSession(stored, providerMode);
+                const renewed = await withRequestTimeout(caller, recoveryTimeoutMs, (signal, arm) => {
+                  arm("credential renewal");
+                  return waitWithSignal(refreshSession(stored, providerMode), signal);
+                });
+                caller?.throwIfAborted();
                 if (renewed.access && renewed.access !== accessToken) {
                   accessToken = renewed.access;
                   saveCredentialsToAuthFile(model.provider, renewed);
                   relogged = true;
-                  const nextId = crypto.randomUUID();
-                  reqBody.request_id = nextId;
-                  reqBody.chat_record_id = nextId;
-                  encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
-                  headers = buildAuthHeaders(encodedBytes, chatURL, {
-                    userID,
-                    authToken: accessToken,
-                    name,
-                    email,
-                    machineID,
-                  });
+                  prepareRetry();
                   continue;
                 }
               } catch {
-                // Renewal failed: fall through to the original error.
+                caller?.throwIfAborted();
               }
             }
           }
           if (e instanceof QoderDailyChatLimitError) {
             if (!e.sawModelOutput && chatEndpointSwitches < MAX_CHAT_ENDPOINT_SWITCHES) {
-              const nextBase = await rotateChatEndpoint(
-                providerMode,
-                { userID, authToken: accessToken, name, email, machineID },
-                attemptedChatBases,
-              );
+              const nextBase = await withRequestTimeout(caller, recoveryTimeoutMs, (signal, arm) => {
+                arm("chat endpoint discovery");
+                return rotateChatEndpoint(
+                  providerMode,
+                  { userID, authToken: accessToken, name, email, machineID },
+                  attemptedChatBases,
+                  signal,
+                );
+              }).catch(() => {
+                caller?.throwIfAborted();
+                return undefined;
+              });
               if (nextBase) {
                 chatEndpointSwitches++;
                 switchedChatEndpoint = true;
-                chatURL = getQoderChatURL(providerMode);
-                headers = buildAuthHeaders(encodedBytes, chatURL, {
-                  userID,
-                  authToken: accessToken,
-                  name,
-                  email,
-                  machineID,
-                });
+                chatBase = nextBase;
+                chatURL = getQoderChatURL(providerMode, chatBase);
+                headers = signRequest();
                 continue;
               }
             }
             throw e;
           }
+          if (e instanceof QoderHttpError && e.retryable) {
+            const hint = e.retryAfterMs;
+            if (sawModelOutput || attempt >= modelBusyRetries || (hint !== undefined && hint > modelBusyMaxWaitMs)) {
+              const delay = hint === undefined ? "" : `, retry-after-ms=${hint}`;
+              const partial = sawModelOutput ? ", after partial output" : "";
+              throw new Error(`${e.message} (attempts=${attempt + 1}${delay}${partial})`);
+            }
+            await sleepWithAbort(hint ?? Math.min(HTTP_RETRY_BASE_MS * 2 ** attempt, modelBusyMaxWaitMs), caller);
+            caller?.throwIfAborted();
+            prepareRetry();
+            continue;
+          }
           if (!(e instanceof QoderModelBusyError)) throw e;
-          if (e.sawModelOutput || output.content.length > 0) {
-            // Keep this wording out of pi-ai's retryable pattern: retrying a
-            // turn that already emitted content would duplicate it.
+          if (sawModelOutput) {
             throw new Error("Qoder model rejected the request after partial output (10605 RESOURCE_LIMIT)");
+          }
+          if (e.queue) {
+            // Release the rejected chat body before waiting on the scheduler.
+            const busy = e.queue;
+            const remainingQueueMs = QUEUE_MAX_WAIT_MS - queueWaitSpentMs;
+            if (remainingQueueMs <= 0) throw formatQueuedBusyError(busy);
+            const { ready, waitedMs } = await waitForQueueSlot({
+              baseUrl: chatBase,
+              recordID,
+              modelKey: qoderModel,
+              queueType: busy.queueType,
+              buildHeaders: (url) => ({
+                "Content-Type": "application/json",
+                ...QODER_CLI_CHAT_HEADERS,
+                ...buildAuthHeaders(null, url, { userID, authToken: accessToken, name, email, machineID }),
+                "X-Model-Key": qoderModel,
+                "X-Request-ID": crypto.randomUUID(),
+                "X-Session-ID": sessionID,
+              }),
+              signal: caller,
+              maxWaitMs: remainingQueueMs,
+            });
+            queueWaitSpentMs += waitedMs;
+            if (!ready) throw formatQueuedBusyError(busy);
           }
           const requestedWaitMs = e.retryAfterMs ?? 0;
           if (attempt >= modelBusyRetries) {
-            throw new QoderModelBusyError(
+            throw new Error(
               `Qoder server error: model is busy (10605 RESOURCE_LIMIT, retryAfterSeconds=${Math.round(requestedWaitMs / 1000)}, attempts=${attempt + 1})`,
-              requestedWaitMs,
             );
           }
           if (requestedWaitMs > modelBusyMaxWaitMs) {
-            throw new QoderModelBusyError(
+            throw new Error(
               `Qoder server error: model is busy (10605 RESOURCE_LIMIT, requested delay ${requestedWaitMs}ms exceeds local cap ${modelBusyMaxWaitMs}ms)`,
-              requestedWaitMs,
             );
           }
-          await sleepWithAbort(requestedWaitMs, options?.signal);
-          // Covers an abort that lands between the wait and the next attempt.
-          options?.signal?.throwIfAborted();
-          // qodercli resets request_id and chat_record_id to ONE new value per
-          // recovery attempt and keeps request_set_id, so the server can
-          // correlate the retry with the same request set.
-          const nextId = crypto.randomUUID();
-          reqBody.request_id = nextId;
-          reqBody.chat_record_id = nextId;
-          encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
-          headers = buildAuthHeaders(encodedBytes, chatURL, {
-            userID,
-            authToken: accessToken,
-            name,
-            email,
-            machineID,
-          });
+          await sleepWithAbort(requestedWaitMs, caller);
+          caller?.throwIfAborted();
+          prepareRetry();
         }
       }
     } catch (e: unknown) {
       const aborted = options?.signal?.aborted === true;
-      if (!aborted && droppedPayloads > 0 && e instanceof UnusableToolCallError) {
-        // Nothing executable has been published either way, so a lost payload is
-        // a transport failure whether or not the turn already streamed text. A
-        // host that replays a classified error drops the failed assistant turn
-        // from the context it re-sends (omp 18.x removes it as `auto-retry`), so
-        // streamed text neither vetoes the retry nor survives into it.
-        //
-        // The terminal message must not be `output` itself: toolcall_start/delta
-        // events already queued carry `partial: output`, and removing their
-        // blocks from it would leave event.partial.content[contentIndex]
-        // undefined. Publish a tool-call-free copy and leave `output` alone.
-        if (process.env.QODER_DEBUG) {
-          console.error(
-            `[pi-provider-qoder] lost tool-call argument stream: ${e.message}, droppedPayloads=${droppedPayloads}`,
-          );
-        }
-        const terminal: AssistantMessage = {
-          ...output,
-          content: output.content.filter((block) => block.type !== "toolCall"),
-          stopReason: "error",
-          errorMessage: lostToolArgumentStream().message,
-        };
-        stream.push({ type: "error", reason: "error", error: terminal });
-        try {
-          stream.end();
-        } catch {}
-        return;
+      const lostArguments = droppedPayloads > 0 && e instanceof UnusableToolCallError;
+      if (!aborted && lostArguments && process.env.QODER_DEBUG) {
+        console.error(`[pi-provider-qoder] lost tool-call argument stream, droppedPayloads=${droppedPayloads}`);
       }
-      // Cancellation outranks recovery: an aborted turn keeps `aborted`, never a
-      // retry-classified server error for a turn the user cancelled.
-      output.stopReason = aborted ? "aborted" : "error";
-      output.errorMessage = e instanceof Error ? e.message : String(e);
-      stream.push({ type: "error", reason: output.stopReason, error: output });
-      try {
-        stream.end();
-      } catch {}
+      // Partial events retain their original indexes. The terminal error carries
+      // no executable calls from the failed attempt.
+      const reason = aborted ? "aborted" : "error";
+      const terminal: AssistantMessage = {
+        ...output,
+        content: output.content.filter((block) => block.type !== "toolCall"),
+        stopReason: reason,
+        errorMessage: aborted
+          ? "Aborted"
+          : lostArguments
+            ? LOST_TOOL_ARGUMENT_STREAM
+            : e instanceof Error
+              ? e.message
+              : "Qoder request failed",
+      };
+      stream.push({ type: "error", reason, error: terminal });
+      stream.end();
     }
   })();
 
